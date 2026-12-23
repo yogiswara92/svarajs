@@ -289,7 +289,8 @@ agent.addTool(...createWebTools({ searchApiKey: process.env.TAVILY_API_KEY })); 
 agent.addTool(...createBrowserTools()); // browser_navigate, browser_get_text, browser_click, browser_screenshot
 ```
 
-`web_search` picks a backend in this order: an explicit `provider`, else Tavily
+`web_search` picks a backend in this order: an explicit `provider`, else Yesvara
+Web (`yesvaraToken` / `YESVARA_WEB_TOKEN`), else Tavily
 (`searchApiKey` / `TAVILY_API_KEY`), else Google Custom Search (`googleApiKey`
 + `googleSearchEngineId`, or `GOOGLE_SEARCH_API_KEY` + `GOOGLE_SEARCH_ENGINE_ID`),
 else a Playwright fallback that scrapes DuckDuckGo's results page - so search
@@ -297,6 +298,13 @@ works with zero API keys as long as the optional `playwright` package is
 installed, though it's slower and can be blocked by network-level filtering
 or bot detection depending on where the agent runs. A real key is more
 reliable; the fallback exists so search isn't entirely unavailable without one.
+
+With Yesvara Web, `web_fetch` also returns readable text for pages built with
+JavaScript and for PDFs, and a third tool, `web_research`, searches, reads the
+best pages and returns the relevant passages with numbered sources. Pages read
+in a session are kept by the service for a day, so a follow-up question on the
+same topic is answered without a new search. `YESVARA_WEB_URL` changes the
+address and `YESVARA_WEB_TIER` sets the plan that decides the daily limit.
 
 `terminal_exec` runs commands through an `ApprovalGate`: known-dangerous
 patterns (`rm -rf`, `sudo`, `mkfs`, fork bombs, ...) are blocked unless
