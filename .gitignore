@@ -57,3 +57,6 @@ coverage/
 .tern-port
 .vscode-test
 .pnp.*
+
+# Runtime state written by tests run from the repo root (outbox copies, keys)
+/.svara/

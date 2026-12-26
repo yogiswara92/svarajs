@@ -38,6 +38,9 @@ import { type SiblingSupervisor, pingHealth, readLogTail } from './supervisor.js
 import { readCalls } from './orchestration.js';
 import { MAX_ATTACHMENT_BYTES, humanSize, messageWithAttachments, safeName, saveAttachment, toInlineImage, type SavedAttachment } from '../channels/attachments.js';
 import { createAdapter, modelSupportsVision, resolveConfig } from '../core/llm.js';
+import { installFromCatalog, listCatalog } from '../skills/catalog.js';
+import { transcribeVoice, voiceMessageText } from '../media/voice.js';
+import { speakableText } from '../media/client.js';
 import type { LLMImage } from '../core/types.js';
 import {
   type DashboardUser, SESSION_COOKIE, LoginLimiter, authenticate, clearSessionCookie, clientIp,
@@ -143,6 +146,8 @@ export interface DashboardOptions {
   supervisor?: SiblingSupervisor;
   /** Set when THIS process is itself a managed sibling: the only credential accepted is this token (sent by the parent's proxy). */
   embeddedToken?: string;
+  /** Plugins listed in the config that could not even be loaded (their file or package is missing). */
+  pluginLoadErrors?: Array<{ module: string; error: string }>;
   /** How long after boot the account-creation page stays open when there is no out-of-band proof of ownership (no linked Telegram). @default 60 minutes */
   setupWindowMs?: number;
 }
@@ -692,15 +697,23 @@ export function mountDashboard(app: SvaraApp, opts: DashboardOptions): void {
     const dir = path.join(configDir ?? process.cwd(), 'uploads', 'web', safeName(sessionId));
     const saved: SavedAttachment[] = [];
     const images: LLMImage[] = [];
+    const spoken: string[] = [];
     for (const f of files) {
       // multer decodes the filename as latin1; browsers send UTF-8.
       const name = Buffer.from(f.originalname, 'latin1').toString('utf8');
-      const att = await saveAttachment({ dir, name, mimeType: f.mimetype || 'application/octet-stream', buffer: f.buffer });
+      const mimeType = f.mimetype || 'application/octet-stream';
+      const att = await saveAttachment({ dir, name, mimeType, buffer: f.buffer });
+      // A recording made with the chat's microphone button becomes words; other audio stays a file for the tools
+      if (mimeType.startsWith('audio/') && /^voice[-_.]/i.test(name)) {
+        const heard = await transcribeVoice(opts.agent.media, opts.agent.voice, f.buffer, { mimeType, filename: name });
+        if (heard.ok) { spoken.push(heard.text); continue; }
+      }
       saved.push(att);
       const inline = toInlineImage(att, f.buffer);
       if (inline) images.push(inline);
     }
-    return { message: messageWithAttachments(text, saved), images: images.length ? images : undefined, text, files: saved };
+    const said = spoken.length ? voiceMessageText(spoken.join('\n'), text) : text;
+    return { message: messageWithAttachments(said, saved), images: images.length ? images : undefined, text: said, files: saved };
   }
 
   // ── Turns in progress ──────────────────────────────────────────────────────────────────
@@ -800,6 +813,33 @@ export function mountDashboard(app: SvaraApp, opts: DashboardOptions): void {
       const key = conn.apiKey;
       const message = (err as Error).message || 'The request failed.';
       res.json({ ok: false, ms: Date.now() - started, error: key ? message.split(key).join('[key]').slice(0, 300) : message.slice(0, 300) });
+    }
+  }));
+
+  // ── Voice: the chat's microphone and "listen" buttons ─────────────────────────────────
+  api.get('/voice', (_req, res) => {
+    const media = opts.agent.media;
+    res.json({ available: media.configured, transcribe: opts.agent.voice.transcribe, reply: opts.agent.voice.reply, voice: opts.agent.voice.voice ?? null, video: media.videoEnabled });
+  });
+
+  api.post('/voice/transcribe', chatUpload, asyncRoute(async (req, res) => {
+    const file = ((req as Request & { files?: Express.Multer.File[] }).files ?? [])[0];
+    if (!file) { res.status(400).json({ error: 'Send the recording as "files".' }); return; }
+    const heard = await transcribeVoice(opts.agent.media, { ...opts.agent.voice, transcribe: true }, file.buffer, { mimeType: file.mimetype || 'audio/webm', filename: file.originalname || 'voice.webm' });
+    if (!heard.ok) { res.status(heard.reason === 'no-endpoint' ? 400 : 502).json({ error: heard.reason === 'no-endpoint' ? 'No speech service is set up for this agent.' : heard.reason }); return; }
+    res.json({ text: heard.text });
+  }));
+
+  api.post('/voice/speak', express.json(), asyncRoute(async (req, res) => {
+    const text = speakableText(String(req.body?.text ?? ''), 4000);
+    if (!text) { res.status(400).json({ error: 'text is required.' }); return; }
+    try {
+      const out = await opts.agent.media.speak(text, { voice: typeof req.body?.voice === 'string' ? req.body.voice : opts.agent.voice.voice, format: 'mp3' });
+      res.setHeader('Content-Type', out.mimeType);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(out.audio);
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
     }
   }));
 
@@ -950,6 +990,11 @@ export function mountDashboard(app: SvaraApp, opts: DashboardOptions): void {
         merged.dashboard = { ...merged.dashboard, token: curDash.token };
       }
       await saveRuntimeConfig(opts.configPath, merged);
+      // Voice settings apply at once (they are read on every voice message); new tools still need a restart
+      if (req.body?.voice || req.body?.media) {
+        const live = await loadRuntimeConfig(opts.configPath).catch(() => null);
+        if (live) opts.agent.setMediaSettings(live.media ?? {}, live.voice ?? {});
+      }
       res.json({ saved: true, restartRequired: true, config: stripDashboardAuth(redactSecrets(merged)) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -1215,6 +1260,55 @@ export function mountDashboard(app: SvaraApp, opts: DashboardOptions): void {
     const registry = opts.agent.getSkillRegistry();
     if (!registry) { res.json({ enabled: false, skills: [] }); return; }
     res.json({ enabled: true, skills: await registry.list() });
+  }));
+
+  // ── Skill catalog (ready-made skills shipped with SvaraJS) ─────────────────────────────
+  api.get('/skills/catalog', asyncRoute(async (_req, res) => {
+    const registry = opts.agent.getSkillRegistry();
+    const installed = new Map((registry ? await registry.list() : []).map((s) => [s.id, s]));
+    res.json({
+      enabled: !!registry,
+      skills: (await listCatalog()).map((s) => ({ ...s, installed: installed.has(s.id), installedVersion: installed.get(s.id)?.version ?? null })),
+    });
+  }));
+
+  api.post('/skills/catalog/:id/install', express.json(), asyncRoute(async (req, res) => {
+    const registry = opts.agent.getSkillRegistry();
+    if (!registry) { res.status(400).json({ error: 'Skills are not enabled on this agent.' }); return; }
+    try {
+      res.status(201).json(await installFromCatalog(registry, req.params.id, { overwrite: req.body?.update === true }));
+    } catch (err) {
+      res.status(/already installed/.test((err as Error).message) ? 409 : 400).json({ error: (err as Error).message });
+    }
+  }));
+
+  // ── Plugins ────────────────────────────────────────────────────────────────────────────
+  api.get('/plugins', asyncRoute(async (_req, res) => {
+    const raw = opts.configPath ? await readRawConfig(opts.configPath).catch(() => ({})) as { plugins?: Array<{ module: string; enabled?: boolean }> } : {};
+    const loaded = opts.agent.listPlugins();
+    res.json({
+      plugins: loaded,
+      configured: (raw.plugins ?? []).map((p) => ({
+        module: p.module,
+        enabled: p.enabled !== false,
+        loaded: loaded.some((l) => l.source === p.module && !l.error),
+        error: loaded.find((l) => l.source === p.module)?.error ?? opts.pluginLoadErrors?.find((e) => e.module === p.module)?.error ?? null,
+      })),
+    });
+  }));
+
+  api.put('/plugins', express.json(), asyncRoute(async (req, res) => {
+    if (!opts.configPath) { res.status(400).json({ error: 'No config file.' }); return; }
+    const list = Array.isArray(req.body?.plugins) ? req.body.plugins : null;
+    if (!list) { res.status(400).json({ error: 'plugins must be a list.' }); return; }
+    const plugins = list.map((p: { module?: unknown; enabled?: unknown; options?: unknown }) => ({
+      module: String(p.module ?? '').trim(),
+      enabled: p.enabled !== false,
+      ...(p.options && typeof p.options === 'object' ? { options: p.options as Record<string, unknown> } : {}),
+    })).filter((p: { module: string }) => p.module);
+    const current = await readRawConfig(opts.configPath);
+    await saveRuntimeConfig(opts.configPath, { ...current, plugins });
+    res.json({ saved: true, restartRequired: true });
   }));
 
   api.get('/skills/:id', asyncRoute(async (req, res) => {
@@ -1721,7 +1815,7 @@ export function mergeConfigUpdates(current: Record<string, unknown>, updates: Re
     const currentTools = (current.tools as Record<string, unknown>) ?? {};
     const updateTools = updates.tools as Record<string, unknown>;
     const mergedTools: Record<string, unknown> = { ...currentTools };
-    for (const key of ['terminal', 'filesystem', 'web', 'browser', 'email']) {
+    for (const key of ['terminal', 'filesystem', 'web', 'browser', 'email', 'computer']) {
       if (!(key in updateTools)) continue;
       const newVal = updateTools[key];
       const oldVal = currentTools[key];
@@ -1752,6 +1846,20 @@ export function mergeConfigUpdates(current: Record<string, unknown>, updates: Re
       (current.llm as Record<string, unknown>) ?? {},
       updates.llm as Record<string, unknown>
     );
+  }
+
+  if (updates.media && typeof updates.media === 'object') {
+    const cur = isPlainObject(current.media) ? current.media : {};
+    const upd = updates.media as Record<string, unknown>;
+    const out = mergeFieldsPreservingSetPlaceholder(cur, upd);
+    // nested sections are merged too, so saving only "voice" settings keeps the video model
+    for (const k of ['transcription', 'speech', 'video']) {
+      if (isPlainObject(upd[k])) out[k] = { ...(isPlainObject(cur[k]) ? cur[k] : {}), ...upd[k] };
+    }
+    merged.media = out;
+  }
+  if (updates.voice && typeof updates.voice === 'object') {
+    merged.voice = { ...(isPlainObject(current.voice) ? current.voice : {}), ...(updates.voice as Record<string, unknown>) };
   }
 
   if (updates.embeddings && typeof updates.embeddings === 'object') {

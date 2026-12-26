@@ -53,7 +53,21 @@ const MIME_TYPES: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.html': 'text/html',
 };
+
+export function mimeTypeOf(filename: string): string | undefined {
+  return MIME_TYPES[path.extname(filename).toLowerCase()];
+}
 
 const FILE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -80,6 +94,58 @@ export function drainPendingTokens(sessionId: string): string[] {
   const tokens = pendingBySession.get(sessionId) ?? [];
   pendingBySession.delete(sessionId);
   return tokens;
+}
+
+/**
+ * Attaches bytes made in this process (a voice reply, a downloaded video) to the reply of `sessionId`, exactly like a
+ * file passed to send_file. The bytes are written to the outbox folder and removed when the link expires.
+ */
+export async function attachBuffer(sessionId: string, data: Buffer, filename: string, opts: { mimeType?: string; stagingDir?: string } = {}): Promise<{ token: string; path: string }> {
+  pruneExpired();
+  const token = crypto.randomUUID();
+  const stagingDir = opts.stagingDir ?? path.join(process.cwd(), '.svara', 'outbox');
+  await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  const absolutePath = path.join(stagingDir, `${token}${path.extname(filename).toLowerCase()}`);
+  await fs.writeFile(absolutePath, data, { mode: 0o600 });
+  registry.set(token, {
+    absolutePath, filename, mimeType: opts.mimeType ?? mimeTypeOf(filename), size: data.length, sessionId, createdAt: Date.now(), staged: true,
+  });
+  const tokens = pendingBySession.get(sessionId) ?? [];
+  tokens.push(token);
+  pendingBySession.set(sessionId, tokens);
+  return { token, path: absolutePath };
+}
+
+/** Registers a file for a channel to send outside a turn (e.g. a voice reply): returns its token without queueing it. */
+export async function stageBuffer(data: Buffer, filename: string, opts: { mimeType?: string; sessionId?: string; stagingDir?: string } = {}): Promise<string> {
+  pruneExpired();
+  const token = crypto.randomUUID();
+  const stagingDir = opts.stagingDir ?? path.join(process.cwd(), '.svara', 'outbox');
+  await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  const absolutePath = path.join(stagingDir, `${token}${path.extname(filename).toLowerCase()}`);
+  await fs.writeFile(absolutePath, data, { mode: 0o600 });
+  registry.set(token, {
+    absolutePath, filename, mimeType: opts.mimeType ?? mimeTypeOf(filename), size: data.length, sessionId: opts.sessionId ?? '', createdAt: Date.now(), staged: true,
+  });
+  return token;
+}
+
+/** Writes bytes into the agent's working folder (or its sandbox container) at `reqPath`, creating folders. */
+export async function writeAgentFile(
+  opts: Pick<SendFileToolOptions, 'rootDir' | 'backend' | 'dockerContainer'>,
+  reqPath: string,
+  data: Buffer,
+): Promise<string> {
+  if (opts.backend === 'docker') {
+    const inContainer = containerPath(reqPath, opts.rootDir ?? '/workspace');
+    const r = await dockerExec(opts.dockerContainer!, ['sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', inContainer], { input: data, timeout: 120_000 });
+    if (r.exitCode !== 0) throw new Error(r.stderr || `Could not write ${reqPath}`);
+    return inContainer;
+  }
+  const resolved = validateWithinDir(reqPath, opts.rootDir ?? process.cwd());
+  await fs.mkdir(path.dirname(resolved), { recursive: true });
+  await fs.writeFile(resolved, data);
+  return resolved;
 }
 
 export interface SendFileToolOptions {
@@ -172,7 +238,7 @@ export function createSendFileTool(opts: SendFileToolOptions = {}): Tool {
       registry.set(token, {
         absolutePath: resolved,
         filename: displayName,
-        mimeType: MIME_TYPES[path.extname(resolved).toLowerCase()],
+        mimeType: mimeTypeOf(displayName) ?? mimeTypeOf(resolved),
         size,
         sessionId: ctx.sessionId,
         createdAt: Date.now(),

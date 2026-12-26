@@ -35,6 +35,8 @@ export interface LLMMessage {
   content: string;
   /** Images for this (user) message - only sent when the model supports vision; never stored in history. */
   images?: LLMImage[];
+  /** Set on the user message that carries pictures a tool returned (a screenshot): only the newest keeps its pictures. */
+  toolImages?: boolean;
   toolCallId?: string;
   toolCalls?: LLMToolCall[];
   name?: string;

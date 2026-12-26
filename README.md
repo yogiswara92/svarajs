@@ -420,6 +420,56 @@ approval before it's saved. Only fetches `SKILL.md` itself, not a skill's
 `references/templates/scripts/assets` subfolders; add those afterward via
 `skill_manage`'s `write_file` action if needed.
 
+### Skill catalog
+
+Ready-made skills ship with SvaraJS. List them with `svara skills:catalog`, install from the dashboard's Skills page, or
+let the agent find and install one itself with the `skill_catalog` tool (it is registered whenever `skillsDir` is set).
+
+```ts
+import { listCatalog, installFromCatalog } from '@yesvara/svara';
+await installFromCatalog(agent.getSkillRegistry()!, 'invoice-maker');
+```
+
+### Voice, video and computer use
+
+```jsonc
+// svara.config.json
+{
+  "voice": { "reply": "auto", "voice": "nova", "language": "id" },   // voice notes in, voice notes out
+  "media": { "video": { "enabled": true, "model": "bytedance/seedance-2.5-flash", "maxSeconds": 8 } },
+  "tools": { "filesystem": true, "computer": true }
+}
+```
+
+- Voice notes from Telegram, WhatsApp and the chat's microphone are transcribed; `voice.reply` decides when the answer is
+  also spoken (`auto` = when the user spoke). Tools: `transcribe_audio`, `text_to_speech`.
+- `video_generate` makes a clip (and asks the user before spending); `video_edit` trims, joins, adds a voice-over, captions
+  and reframes with ffmpeg.
+- `computer` sees a desktop and drives it with the mouse and keyboard. With a docker terminal it uses a private virtual
+  desktop in that container; locally it controls the real screen.
+
+Audio and video go to OpenAI-shaped endpoints (`/audio/transcriptions`, `/audio/speech`, `/videos`) on the chat
+connection, or on `media.baseURL` with `media.apiKey`.
+
+### Plugins
+
+```js
+// plugins/stock/index.mjs  (scaffold: svara plugin new stock)
+import { definePlugin } from '@yesvara/svara';
+export default definePlugin({
+  name: 'stock',
+  setup(api) {
+    api.addTool({ name: 'stock_lookup', description: 'Units in stock', parameters: { sku: { type: 'string', description: 'SKU', required: true } }, run: async ({ sku }) => ({ sku, units: 12 }) });
+    api.on('toolCall', (c) => (c.name === 'terminal_exec' ? { block: 'No shell on this agent.' } : undefined));
+    api.on('reply', (e) => ({ text: e.text }));
+    api.route('post', '/webhook', (req, res) => res.json({ ok: true })); // POST /plugins/stock/webhook
+  },
+});
+```
+
+Add it under `"plugins": [{ "module": "./plugins/stock", "options": {} }]`, or call `await agent.use(plugin, options)` in
+library mode. A plugin runs with the agent's own permissions: add only code you trust.
+
 ### Learning Memory (MEMORY.md / USER.md)
 
 Persistent notes injected into the system prompt: `MEMORY.md` for what the

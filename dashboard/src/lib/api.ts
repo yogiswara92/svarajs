@@ -192,4 +192,7 @@ export const api = {
     authFetch(path, { method: 'POST', body: body !== undefined ? JSON.stringify(body) : undefined }),
   /** Same as postStream but sends multipart (files + fields); the browser sets the boundary header itself. */
   postStreamForm: (path: string, form: FormData) => authFetch(path, { method: 'POST', body: form }),
+  /** POST JSON, get binary back (e.g. spoken audio). */
+  blob: async (path: string, body?: unknown) =>
+    (await authFetch(path, { method: 'POST', body: body !== undefined ? JSON.stringify(body) : undefined })).blob(),
 };

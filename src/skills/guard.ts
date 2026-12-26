@@ -34,7 +34,7 @@ export function guardSkillContent(body: string, trust: SkillTrust): SkillGuardRe
   const findings = scanForThreats(body);
   if (findings.length === 0) return { verdict: 'allow', findings };
 
-  if (trust === 'human') {
+  if (trust === 'human' || trust === 'official') {
     // Implicitly trusted - allow, findings still surfaced for visibility.
     return { verdict: 'allow', findings };
   }

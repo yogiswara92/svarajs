@@ -35,6 +35,10 @@ import { createSvaramindSaveFileTool } from '../integrations/svaramindFiles.js';
 import { createSvaramindContextProvider } from '../integrations/svaramindContext.js';
 import { needsRefresh, refreshOAuthConfig } from '../mcp/oauth.js';
 import { createEmailTools } from '../tools/builtin/email.js';
+import { createComputerTool } from '../tools/builtin/computer.js';
+import { createVoiceTools, createVideoTools } from '../media/tools.js';
+import { createSkillCatalogTool } from '../skills/catalog.js';
+import { loadPluginModule } from '../plugins/index.js';
 import type { McpServerConfig } from '../mcp/types.js';
 
 export interface StandaloneRuntime {
@@ -57,6 +61,7 @@ export async function startStandaloneRuntime(
 ): Promise<StandaloneRuntime> {
   const config = { ...(await loadRuntimeConfig(configPath)), ...overrides };
   const approvalQueue = new ApprovalQueue();
+  const pluginLoadErrors: Array<{ module: string; error: string }> = [];
 
   const agent = new SvaraAgent({
     name: config.name,
@@ -78,6 +83,8 @@ export async function startStandaloneRuntime(
     backgroundReview: config.backgroundReview,
     hostPrompt: config.hostPrompt,
     timezone: config.timezone,
+    media: config.media,
+    voice: config.voice,
   });
 
   if (config.tools.terminal) {
@@ -105,6 +112,34 @@ export async function startStandaloneRuntime(
   if (config.tools.browser) {
     createBrowserTools(toolOpts(config.tools.browser)).forEach((t) => agent.addTool(t));
   }
+
+  if (config.tools.computer) {
+    const c = toolOpts(config.tools.computer) as { backend?: 'local' | 'docker'; dockerContainer?: string };
+    const sandbox = (toolOpts(config.tools.terminal) as { backend?: string; dockerContainer?: string });
+    // A sandboxed agent's desktop lives in the same container as its terminal
+    const dockerContainer = c.dockerContainer ?? (sandbox.backend === 'docker' ? sandbox.dockerContainer : undefined);
+    try {
+      agent.addTool(createComputerTool({ ...c, backend: c.backend ?? (dockerContainer ? 'docker' : 'local'), dockerContainer }));
+    } catch (err) {
+      console.warn(`[@yesvara/svara] computer use is off: ${(err as Error).message}`);
+    }
+  }
+
+  // Voice and video: where the agent's files are decides where recordings are read and clips are saved/edited
+  {
+    const fsOpts = toolOpts(config.tools.filesystem) as { rootDir?: string; backend?: 'local' | 'docker'; dockerContainer?: string };
+    const place = config.tools.filesystem
+      ? { backend: fsOpts.backend ?? 'local', dockerContainer: fsOpts.dockerContainer, rootDir: fsOpts.rootDir ?? (fsOpts.backend === 'docker' ? '/workspace' : undefined) }
+      : undefined;
+    const media = agent.media;
+    if (media.configured) {
+      createVoiceTools({ media, place }).forEach((t) => agent.addTool(t));
+    }
+    createVideoTools({ media, place }).forEach((t) => agent.addTool(t));
+  }
+
+  const skillRegistry = agent.getSkillRegistry();
+  if (skillRegistry) agent.addTool(createSkillCatalogTool(skillRegistry));
 
   // Delegation is always available - the child inherits whatever tools were just wired above.
   createDelegateTools(agent).forEach((t) => agent.addTool(t));
@@ -223,7 +258,23 @@ export async function startStandaloneRuntime(
   }, 5 * 60 * 1000);
   oauthTimer.unref?.();
 
+  // Plugins come last among the tools, so their hooks also see the built-in ones
+  const configDir = path.dirname(path.resolve(configPath));
+  for (const entry of config.plugins) {
+    if (entry.enabled === false) continue;
+    try {
+      const plugin = await loadPluginModule(entry.module, configDir);
+      await agent.use(plugin, entry.options ?? {}, entry.module);
+    } catch (err) {
+      console.error(`[@yesvara/svara] plugin ${entry.module} could not be loaded: ${(err as Error).message}`);
+      pluginLoadErrors.push({ module: entry.module, error: (err as Error).message });
+    }
+  }
+
   const app = new SvaraApp({ cors: true });
+  for (const r of agent.getPluginRoutes()) {
+    app.getExpressApp()[r.method](`/plugins/${r.plugin}${r.path}`, r.handler);
+  }
 
   // Scoped to just this route, not SvaraApp's global apiKey option - that
   // would also lock out /health and clash with the dashboard's own,
@@ -337,6 +388,7 @@ export async function startStandaloneRuntime(
       supervisor,
       embeddedToken,
       configPath,
+      pluginLoadErrors,
     });
   }
 

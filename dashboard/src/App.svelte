@@ -20,10 +20,12 @@
   import SettingsCapabilities from './routes/settings/Capabilities.svelte';
   import SettingsChannels from './routes/settings/Channels.svelte';
   import SettingsApi from './routes/settings/Api.svelte';
+  import SettingsMedia from './routes/settings/Media.svelte';
+  import Plugins from './routes/Plugins.svelte';
 
   const KNOWN_PAGES = new Set([
-    'account', 'overview', 'agents', 'chat', 'tools', 'skills', 'knowledge', 'mcp', 'memory', 'cron',
-    'settings-general', 'settings-provider', 'settings-capabilities', 'settings-channels', 'settings-api',
+    'account', 'overview', 'agents', 'chat', 'tools', 'skills', 'knowledge', 'mcp', 'memory', 'cron', 'plugins',
+    'settings-general', 'settings-provider', 'settings-capabilities', 'settings-channels', 'settings-api', 'settings-media',
   ]);
 
   let page = 'overview';
@@ -193,6 +195,10 @@
       <SettingsChannels />
     {:else if page === 'settings-api'}
       <SettingsApi />
+    {:else if page === 'settings-media'}
+      <SettingsMedia />
+    {:else if page === 'plugins'}
+      <Plugins />
     {/if}
   </main>
 </div>

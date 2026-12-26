@@ -11,7 +11,7 @@
   let saved = false;
 
   let form = {
-    terminal: false, filesystem: false, web: false, browser: false,
+    terminal: false, filesystem: false, web: false, browser: false, computer: false,
     webProvider: '', webSearchApiKey: '', webGoogleApiKey: '', webGoogleSearchEngineId: '',
     skillsDir: '', learningMemory: false, backgroundReview: false, maxIterations: '',
   };
@@ -86,6 +86,7 @@
     { key: 'filesystem', icon: 'folder', title: 'Filesystem', desc: 'file_read / file_write / list_files' },
     { key: 'web', icon: 'globe', title: 'Web', desc: 'web_fetch / web_search' },
     { key: 'browser', icon: 'camera', title: 'Browser', desc: 'Requires the optional "playwright" package' },
+    { key: 'computer', icon: 'grid', title: 'Computer use', desc: 'computer - sees a desktop and uses the mouse and keyboard. Needs a model that can see images. With a sandboxed terminal it gets its own virtual desktop; otherwise it controls THIS machine\'s screen (Linux: xdotool + ImageMagick, macOS: cliclick)' },
   ];
 
   function populateForm(config) {
@@ -96,6 +97,7 @@
       filesystem: !!config.tools?.filesystem,
       web: !!config.tools?.web,
       browser: !!config.tools?.browser,
+      computer: !!config.tools?.computer,
       webProvider: webConfig.provider || '',
       webSearchApiKey: webConfig.searchApiKey || '',
       webGoogleApiKey: webConfig.googleApiKey || '',
@@ -145,6 +147,7 @@
           filesystem: form.filesystem,
           web: form.web ? webOptions : false,
           browser: form.browser,
+          computer: form.computer,
         },
         skillsDir: form.skillsDir || undefined,
         learningMemory: form.learningMemory,

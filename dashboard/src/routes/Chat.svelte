@@ -59,6 +59,66 @@
 
   async function loadCapabilities() {
     try { capabilities = await api.get('/api/chat/capabilities'); } catch { /* defaults are fine */ }
+    try { voiceStatus = await api.get('/api/voice'); } catch { voiceStatus = null; }
+  }
+
+  // ── Voice: record a message with the microphone, listen to an answer ──
+  let voiceStatus = null;
+  let recorder = null;
+  let recording = false;
+  let recordSeconds = 0;
+  let recordTimer = null;
+  let speakingIndex = -1;
+  let player = null;
+
+  async function toggleRecording() {
+    if (recording) { recorder?.stop(); return; }
+    sendError = '';
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      sendError = 'The microphone is blocked. Allow it for this page in the browser settings.';
+      return;
+    }
+    const type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'].find((t) => window.MediaRecorder?.isTypeSupported?.(t)) || '';
+    const chunks = [];
+    recorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      clearInterval(recordTimer);
+      recording = false;
+      const mime = (recorder.mimeType || 'audio/webm').split(';')[0];
+      const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm';
+      const blob = new Blob(chunks, { type: mime });
+      if (blob.size < 1200) { sendError = 'That recording was too short.'; return; }
+      // a "voice-" name tells the server to turn it into words before the agent reads it
+      const file = new File([blob], `voice-${Date.now()}.${ext}`, { type: mime });
+      const text = input.trim();
+      input = '';
+      const result = await sendMessage({ text, files: [{ id: crypto.randomUUID(), file, url: null }] });
+      if (!result.ok) input = text;
+    };
+    recorder.start();
+    recording = true;
+    recordSeconds = 0;
+    recordTimer = setInterval(() => { recordSeconds += 1; if (recordSeconds >= 300) recorder?.stop(); }, 1000);
+  }
+
+  async function listen(index, text) {
+    if (player) { player.pause(); player = null; }
+    if (speakingIndex === index) { speakingIndex = -1; return; }
+    speakingIndex = index;
+    try {
+      const blob = await api.blob('/api/voice/speak', { text });
+      player = new Audio(URL.createObjectURL(blob));
+      player.onended = () => { speakingIndex = -1; };
+      await player.play();
+    } catch (e) {
+      speakingIndex = -1;
+      sendError = e?.message || 'Could not read this aloud.';
+    }
   }
 
   function addFiles(list) {
@@ -286,7 +346,7 @@
       {:else if messages.length === 0}
         <p class="muted chat-empty">Send a message to start.</p>
       {/if}
-      {#each messages as msg}
+      {#each messages as msg, i}
         <div class="chat-message {msg.role}">
           <div class="chat-bubble">
             {#if msg.role === 'assistant' && msg.toolsUsed && msg.toolsUsed.length > 0}
@@ -322,10 +382,21 @@
                 </div>
               {/if}
               {#if msg.content}<div class="chat-bubble-text">{@html renderMarkdown(msg.content)}</div>{/if}
+              {#if msg.role === 'assistant' && msg.content && !msg.streaming && voiceStatus?.available}
+                <button type="button" class="listen-btn" on:click={() => listen(i, msg.content)} title={speakingIndex === i ? 'Stop' : 'Listen'} aria-label={speakingIndex === i ? 'Stop reading' : 'Read aloud'}>
+                  <Icon name="volume" /> {speakingIndex === i ? 'Stop' : 'Listen'}
+                </button>
+              {/if}
             {/if}
             {#if msg.role === 'assistant' && msg.attachments && msg.attachments.length > 0}
               <div class="attachments-list">
                 {#each msg.attachments as att}
+                  {#if att.mimeType?.startsWith('audio/')}
+                    <audio class="attachment-audio" controls src={withBase(att.url)}></audio>
+                  {:else if att.mimeType?.startsWith('video/')}
+                    <!-- svelte-ignore a11y-media-has-caption -->
+                    <video class="attachment-video" controls src={withBase(att.url)}></video>
+                  {/if}
                   <a class="attachment-card" href={withBase(att.url)} download={att.filename} target="_blank" rel="noopener">
                     <Icon name="file" />
                     <span class="attachment-info">
@@ -378,6 +449,11 @@
       <button type="button" class="attach-btn" title="Attach images or files" aria-label="Attach images or files" disabled={sending} on:click={() => fileInput.click()}>
         <Icon name="paperclip" />
       </button>
+      {#if voiceStatus?.available && voiceStatus?.transcribe}
+        <button type="button" class="attach-btn" class:recording title={recording ? 'Stop and send' : 'Record a voice message'} aria-label={recording ? 'Stop recording and send' : 'Record a voice message'} disabled={sending && !recording} on:click={toggleRecording}>
+          <Icon name="mic" />{#if recording}<span class="rec-time">{Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')}</span>{/if}
+        </button>
+      {/if}
       <textarea
         bind:value={input}
         on:keydown={onKeydown}
@@ -392,6 +468,12 @@
 </div>
 
 <style>
+  .listen-btn { margin-top: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; background: none; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; color: var(--text-muted, #64748b); cursor: pointer; }
+  .listen-btn:hover { color: var(--primary); border-color: var(--primary); }
+  .attach-btn.recording { color: #fff; background: var(--danger); border-color: var(--danger); }
+  .rec-time { font-size: 11px; margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .attachment-audio { width: 100%; max-width: 360px; margin-bottom: 6px; }
+  .attachment-video { width: 100%; max-width: 420px; border-radius: 8px; margin-bottom: 6px; }
   .chat-main { position: relative; }
   .working { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--primary-dark); font-weight: 600; }
   .working-dot { width: 0.45rem; height: 0.45rem; border-radius: 50%; background: var(--primary); animation: pulse 1.1s ease-in-out infinite; }

@@ -18,6 +18,7 @@
  */
 
 import { loadPlaywright } from '../lazyDeps.js';
+import { withImages } from '../../core/toolImages.js';
 import type { Tool } from '../../types.js';
 import type { Browser, Page, ElementHandle } from 'playwright';
 import { assertPublicUrl, networkGuardEnabled } from '../../security/netGuard.js';
@@ -178,13 +179,13 @@ export function createBrowserTools(opts: BrowserToolsOptions = {}): Tool[] {
 
   const screenshot: Tool = {
     name: 'browser_screenshot',
-    description: 'Take a screenshot of the current page. Returns a base64-encoded PNG.',
+    description: 'Take a screenshot of the current page and look at it (needs a model that can see images).',
     parameters: {},
     timeout: timeout + 5_000,
     async run() {
       const page = await getPage(headless);
-      const buffer = await page.screenshot({ type: 'png' });
-      return { image: buffer.toString('base64'), format: 'png' };
+      const buffer = await page.screenshot({ type: 'jpeg', quality: 70 });
+      return withImages({ url: page.url(), title: await page.title().catch(() => '') }, [{ mimeType: 'image/jpeg', base64: buffer.toString('base64') }]);
     },
   };
 

@@ -30,11 +30,13 @@
     { key: 'settings-provider', label: 'AI Provider', icon: 'cpu' },
     { key: 'settings-capabilities', label: 'Capabilities', icon: 'toggle' },
     { key: 'settings-channels', label: 'Channels', icon: 'radio' },
+    { key: 'settings-media', label: 'Voice & video', icon: 'mic' },
     { key: 'settings-api', label: 'API & Webhooks', icon: 'hash' },
     { key: 'tools', label: 'Tools', icon: 'wrench' },
     { key: 'skills', label: 'Skills', icon: 'book' },
     { key: 'knowledge', label: 'Knowledge', icon: 'database' },
     { key: 'mcp', label: 'MCP', icon: 'grid' },
+    { key: 'plugins', label: 'Plugins', icon: 'puzzle' },
     { key: 'memory', label: 'Memory', icon: 'brain' },
     { key: 'cron', label: 'Cron', icon: 'clock' },
   ];

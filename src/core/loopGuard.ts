@@ -39,6 +39,15 @@ export function pruneToolResults(messages: LLMMessage[], opts: PruneOptions = {}
   const maxOld = opts.maxOld ?? 2000;
   const keepChars = opts.keepChars ?? 600;
 
+  // Only the newest picture a tool showed the model is kept: older screenshots are a stale view and cost the most
+  let newestPicture = true;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m.toolImages || !m.images?.length) continue;
+    if (newestPicture) { newestPicture = false; continue; }
+    messages[i] = { ...m, images: undefined, content: '[An earlier screenshot was removed to save space.]' };
+  }
+
   let recent = 0;
   let lastPage = true;
   for (let i = messages.length - 1; i >= 0; i--) {

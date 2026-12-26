@@ -18,6 +18,7 @@ import fs from 'fs/promises';
 import type { SvaraAgent, SvaraChannel } from '../core/agent.js';
 import type { IncomingMessage, ChannelName, Attachment } from '../core/types.js';
 import { getRegisteredFile } from '../tools/builtin/sendFile.js';
+import { transcribeVoice, voiceMessageText, voiceNoteFor, wantsVoiceReply } from '../media/voice.js';
 import type express from 'express';
 
 export interface WhatsAppChannelConfig {
@@ -31,6 +32,8 @@ export interface WhatsAppChannelConfig {
   apiVersion?: string;
 }
 
+interface WAAudioMessage { id: string; from: string; timestamp: string; audio: { id: string; mime_type?: string; voice?: boolean } }
+
 interface WABody {
   object: string;
   entry: Array<{
@@ -39,6 +42,7 @@ interface WABody {
         messages?: Array<{
           id: string; from: string; timestamp: string;
           type: string; text?: { body: string };
+          audio?: { id: string; mime_type?: string; voice?: boolean };
         }>;
       };
     }>;
@@ -99,6 +103,12 @@ export class WhatsAppChannel implements SvaraChannel {
       for (const entry of req.body.entry) {
         for (const change of entry.changes) {
           for (const waMsg of change.value.messages ?? []) {
+            if (waMsg.type === 'audio' && waMsg.audio?.id) {
+              await this.handleAudio(waMsg as WAAudioMessage).catch((err: Error) =>
+                console.error('[@yesvara/svara] WhatsApp voice error:', err.message)
+              );
+              continue;
+            }
             if (waMsg.type !== 'text' || !waMsg.text?.body) continue;
             await this.handle(waMsg).catch((err: Error) =>
               console.error('[@yesvara/svara] WhatsApp error:', err.message)
@@ -122,7 +132,39 @@ export class WhatsAppChannel implements SvaraChannel {
 
   async stop(): Promise<void> { /* HTTP-based, no persistent connection */ }
 
-  private async handle(waMsg: { id: string; from: string; timestamp: string; text?: { body: string } }): Promise<void> {
+  private async handleAudio(waMsg: WAAudioMessage): Promise<void> {
+    let audio: Buffer;
+    try {
+      audio = await this.downloadMedia(waMsg.audio.id);
+    } catch (err) {
+      await this.sendMessage(waMsg.from, "Sorry, I couldn't download that voice message. Please send it again.");
+      throw err;
+    }
+    const mime = (waMsg.audio.mime_type || 'audio/ogg').split(';')[0].trim();
+    const heard = await transcribeVoice(this.agent.media, this.agent.voice, audio, { mimeType: mime, filename: mime.includes('ogg') ? 'voice.ogg' : 'audio.mp3' });
+    if (!heard.ok) {
+      await this.sendMessage(waMsg.from, heard.reason === 'off' || heard.reason === 'no-endpoint'
+        ? "I can't listen to voice messages here yet. Please type your message."
+        : "Sorry, I couldn't make out that voice message. Could you try again or type it?");
+      return;
+    }
+    await this.handle({ ...waMsg, text: { body: voiceMessageText(heard.text) } }, true);
+  }
+
+  /** Media from a webhook is an id: ask for its short-lived URL, then fetch it with the same token. */
+  private async downloadMedia(mediaId: string): Promise<Buffer> {
+    const version = this.config.apiVersion ?? 'v19.0';
+    const meta = await fetch(`https://graph.facebook.com/${version}/${encodeURIComponent(mediaId)}`, { headers: { Authorization: `Bearer ${this.config.token}` } });
+    const info = await meta.json() as { url?: string; error?: { message: string } };
+    if (!info.url) throw new Error(`WhatsApp API: ${info.error?.message ?? 'no media url'}`);
+    const res = await fetch(info.url, { headers: { Authorization: `Bearer ${this.config.token}` } });
+    if (!res.ok) throw new Error(`WhatsApp media download failed (${res.status})`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > 25 * 1024 * 1024) throw new Error('voice message larger than 25 MB');
+    return buf;
+  }
+
+  private async handle(waMsg: { id: string; from: string; timestamp: string; text?: { body: string } }, spoke = false): Promise<void> {
     const message: IncomingMessage = {
       id: waMsg.id,
       sessionId: waMsg.from,
@@ -136,9 +178,38 @@ export class WhatsAppChannel implements SvaraChannel {
     try {
       const result = await this.agent.receive(message);
       await this.send(waMsg.from, result.response, result.attachments);
+      if (wantsVoiceReply(this.agent.voice, spoke) && !result.attachments?.some((a) => a.mimeType?.startsWith('audio/'))) {
+        const note = await voiceNoteFor(this.agent.media, this.agent.voice, result.response);
+        if (note) await this.sendAudio(waMsg.from, note).catch((err: Error) => console.error('[@yesvara/svara] WhatsApp voice reply failed:', err.message));
+      }
     } catch (err) {
       await this.sendMessage(waMsg.from, 'Sorry, something went wrong. Please try again.');
       throw err;
+    }
+  }
+
+  private async uploadMedia(data: Buffer, mimeType: string, filename: string): Promise<string> {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mimeType);
+    form.append('file', new Blob([data], { type: mimeType }), filename);
+    const uploadRes = await fetch(`${this.apiUrl}/media`, { method: 'POST', headers: { Authorization: `Bearer ${this.config.token}` }, body: form });
+    const uploadData = await uploadRes.json() as { id?: string; error?: { message: string } };
+    if (!uploadData.id) throw new Error(`WhatsApp API: ${uploadData.error?.message ?? 'media upload failed'}`);
+    return uploadData.id;
+  }
+
+  /** An OGG/Opus file goes out as a voice note (played inline, like one the user records). */
+  private async sendAudio(to: string, audio: Buffer, mimeType = 'audio/ogg'): Promise<void> {
+    const id = await this.uploadMedia(audio, mimeType, mimeType === 'audio/ogg' ? 'reply.ogg' : 'reply.mp3');
+    const res = await fetch(`${this.apiUrl}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'audio', audio: { id } }),
+    });
+    if (!res.ok) {
+      const err = await res.json() as { error?: { message: string } };
+      throw new Error(`WhatsApp API: ${err.error?.message}`);
     }
   }
 
@@ -148,6 +219,7 @@ export class WhatsAppChannel implements SvaraChannel {
     const file = getRegisteredFile(attachment.token);
     if (!file) return;
     const buffer = await fs.readFile(file.absolutePath);
+    if (file.mimeType === 'audio/ogg' || file.mimeType === 'audio/mpeg') { await this.sendAudio(to, buffer, file.mimeType); return; }
 
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');

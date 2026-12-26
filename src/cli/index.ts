@@ -113,6 +113,42 @@ userCmd.command('list').description('List login accounts')
     try { await userList(opts); } catch (err) { console.error((err as Error).message); process.exit(1); }
   });
 
+// ── svara plugin ... / svara skills catalog ──────────────────────────────────────
+const pluginCmd = program.command('plugin').description('Create and list plugins');
+pluginCmd.command('new <name>').description('Scaffold plugins/<name> and add it to svara.config.json')
+  .option('--config <path>', 'Path to the runtime config file', 'svara.config.json')
+  .action(async (name: string, opts: { config: string }) => {
+    const { PLUGIN_NAME, pluginScaffold } = await import('../plugins/index.js');
+    if (!PLUGIN_NAME.test(name)) { console.error('Use lowercase letters, digits and dashes for the name.'); process.exit(1); }
+    const base = path.dirname(path.resolve(opts.config));
+    const dir = path.join(base, 'plugins', name);
+    if (fs.existsSync(dir)) { console.error(`${dir} already exists.`); process.exit(1); }
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [file, content] of Object.entries(pluginScaffold(name))) fs.writeFileSync(path.join(dir, file), content);
+    if (fs.existsSync(opts.config)) {
+      const cfg = JSON.parse(fs.readFileSync(opts.config, 'utf-8'));
+      cfg.plugins = [...(Array.isArray(cfg.plugins) ? cfg.plugins : []), { module: `./plugins/${name}`, enabled: true, options: {} }];
+      fs.writeFileSync(opts.config, `${JSON.stringify(cfg, null, 2)}\n`);
+      console.log(`Created plugins/${name} and added it to ${opts.config}. Restart the agent to load it.`);
+    } else {
+      console.log(`Created plugins/${name}. Add { "module": "./plugins/${name}" } to "plugins" in your svara.config.json.`);
+    }
+  });
+pluginCmd.command('list').description('Show the plugins in svara.config.json')
+  .option('--config <path>', 'Path to the runtime config file', 'svara.config.json')
+  .action((opts: { config: string }) => {
+    const cfg = fs.existsSync(opts.config) ? JSON.parse(fs.readFileSync(opts.config, 'utf-8')) : {};
+    const list = Array.isArray(cfg.plugins) ? cfg.plugins : [];
+    if (!list.length) { console.log('No plugins. Create one with: svara plugin new <name>'); return; }
+    for (const p of list) console.log(`${p.enabled === false ? 'off' : 'on '}  ${p.module}`);
+  });
+
+program.command('skills:catalog').description('List the ready-made skills that ship with SvaraJS')
+  .action(async () => {
+    const { listCatalog } = await import('../skills/catalog.js');
+    for (const s of await listCatalog()) console.log(`${s.id.padEnd(22)} ${s.category.padEnd(14)} ${s.description}`);
+  });
+
 // ── svara db:* commands ────────────────────────────────────────────────────────
 
 // svara db:list-chunks

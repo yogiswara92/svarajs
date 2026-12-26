@@ -64,7 +64,13 @@ export { createWebTools } from './tools/builtin/web.js';
  * (`npm install playwright && npx playwright install chromium`).
  */
 export { createBrowserTools, closeBrowser } from './tools/builtin/browser.js';
-export { createSendFileTool, getRegisteredFile } from './tools/builtin/sendFile.js';
+export { createSendFileTool, getRegisteredFile, attachBuffer } from './tools/builtin/sendFile.js';
+export { createComputerTool } from './tools/builtin/computer.js';
+export { withImages } from './core/toolImages.js';
+export { MediaClient, MediaError, speakableText } from './media/client.js';
+export { createVoiceTools, createVideoTools, createVideoEditTool } from './media/tools.js';
+export { definePlugin, PluginManager, loadPluginModule } from './plugins/index.js';
+export { listCatalog, installFromCatalog, createSkillCatalogTool } from './skills/catalog.js';
 
 // ─── Security ─────────────────────────────────────────────────────────────────
 
@@ -167,6 +173,11 @@ export type { FilesystemToolsOptions } from './tools/builtin/filesystem.js';
 export type { WebToolsOptions } from './tools/builtin/web.js';
 export type { BrowserToolsOptions } from './tools/builtin/browser.js';
 export type { SendFileToolOptions, RegisteredFile } from './tools/builtin/sendFile.js';
+export type { ComputerToolOptions } from './tools/builtin/computer.js';
+export type { MediaSettings, VideoRequest, VideoJob } from './media/client.js';
+export type { VoiceSettings } from './media/voice.js';
+export type { SvaraPlugin, PluginApi, PluginHooks, HookName, MessageEvent, ReplyEvent, ToolCallEvent, ToolResultEvent, LoadedPlugin } from './plugins/index.js';
+export type { CatalogSkill } from './skills/catalog.js';
 export type { ApprovalGateOptions, ApprovalResult } from './security/approval.js';
 export type { ContextCompressorOptions } from './memory/compressor.js';
 export type {

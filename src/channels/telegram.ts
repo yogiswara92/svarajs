@@ -13,6 +13,7 @@ import type { IncomingMessage, ChannelName, Attachment, LLMImage } from '../core
 import { getRegisteredFile } from '../tools/builtin/sendFile.js';
 import { attachProgressReporter } from './progressReporter.js';
 import { toTelegramMarkdown, stripMarkdown } from './telegramFormat.js';
+import { transcribeVoice, voiceMessageText, voiceNoteFor, wantsVoiceReply } from '../media/voice.js';
 
 export interface TelegramChannelConfig {
   token: string;
@@ -35,13 +36,15 @@ interface TGMessage {
   caption?: string;
   photo?: Array<{ file_id: string; file_size?: number; width: number; height: number }>;
   document?: TGFileInfo;
+  voice?: TGFileInfo & { duration?: number };
+  audio?: TGFileInfo & { duration?: number };
   // Media this channel cannot read yet - each gets a polite reply instead of silence.
-  voice?: unknown; audio?: unknown; video?: unknown; video_note?: unknown; sticker?: unknown; animation?: unknown;
+  video?: unknown; video_note?: unknown; sticker?: unknown; animation?: unknown;
   contact?: unknown; location?: unknown; poll?: unknown;
 }
 
 const UNSUPPORTED_MEDIA: Array<[keyof TGMessage, string]> = [
-  ['voice', 'voice messages'], ['audio', 'audio files'], ['video', 'videos'], ['video_note', 'video messages'],
+  ['video', 'videos'], ['video_note', 'video messages'],
   ['animation', 'GIFs'], ['sticker', 'stickers'], ['contact', 'contacts'], ['location', 'locations'], ['poll', 'polls'],
 ];
 
@@ -130,7 +133,13 @@ export class TelegramChannel implements SvaraChannel {
     // tell the agent where it is - and show images to the model directly when it can see them.
     let text = msg.text ?? '';
     let images: LLMImage[] | undefined;
-    if (!msg.text) {
+    let spoke = false;
+    if (!msg.text && (msg.voice || msg.audio)) {
+      const heard = await this.collectVoice(msg);
+      if (heard.kind === 'reply') { await this.sendMessage(msg.chat.id, heard.text); return; }
+      text = heard.text;
+      spoke = true;
+    } else if (!msg.text) {
       const media = await this.collectMedia(msg);
       if (media.kind === 'ignore') return;
       if (media.kind === 'reply') { await this.sendMessage(msg.chat.id, media.text); return; }
@@ -195,6 +204,11 @@ export class TelegramChannel implements SvaraChannel {
         await this.api('editMessageText', { chat_id: msg.chat.id, message_id: progressMessageId, text: reporter.summary() }).catch(() => {});
       }
       await this.deliver(msg.chat.id, result.response, result.attachments);
+      if (wantsVoiceReply(this.agent.voice, spoke) && !result.attachments?.some((a) => a.mimeType?.startsWith('audio/'))) {
+        await this.api('sendChatAction', { chat_id: msg.chat.id, action: 'record_voice' }).catch(() => {});
+        const note = await voiceNoteFor(this.agent.media, this.agent.voice, result.response);
+        if (note) await this.sendVoice(msg.chat.id, note).catch((err: Error) => console.error('[@yesvara/svara] Telegram sendVoice failed:', err.message));
+      }
     } catch (err) {
       reporter.stop();
       clearInterval(typingTimer);
@@ -204,6 +218,48 @@ export class TelegramChannel implements SvaraChannel {
         console.error('[@yesvara/svara] Telegram error:', (err as Error).message);
       }
     }
+  }
+
+  /** Downloads a voice note / audio file, keeps it next to other uploads, and turns it into text for the agent. */
+  private async collectVoice(msg: TGMessage): Promise<{ kind: 'ok'; text: string } | { kind: 'reply'; text: string }> {
+    const file = (msg.voice ?? msg.audio)!;
+    if ((file.file_size ?? 0) > MAX_ATTACHMENT_BYTES) return { kind: 'reply', text: `That recording is too large for me (${humanSize(file.file_size!)}).` };
+    try {
+      const buffer = await this.download(file.file_id);
+      const mime = file.mime_type ?? (msg.voice ? 'audio/ogg' : 'audio/mpeg');
+      const name = file.file_name ?? (msg.voice ? 'voice.ogg' : 'audio.mp3');
+      const dir = path.join(this.config.downloadDir ?? path.join(process.cwd(), 'uploads', 'telegram'), String(msg.chat.id));
+      const saved = await saveAttachment({ dir, name, mimeType: mime, buffer });
+      const heard = await transcribeVoice(this.agent.media, this.agent.voice, buffer, { mimeType: mime, filename: name });
+      if (heard.ok) return { kind: 'ok', text: voiceMessageText(heard.text, msg.caption ?? '') };
+      if (heard.reason === 'off' || heard.reason === 'no-endpoint') {
+        // Not transcribed here: the agent still gets the file and can use transcribe_audio or its own tools
+        return { kind: 'ok', text: messageWithAttachments((msg.caption ?? '').trim() || 'The user sent a voice message.', [saved]) };
+      }
+      return { kind: 'reply', text: "Sorry, I couldn't make out that voice message. Could you try again or type it?" };
+    } catch (err) {
+      console.error('[@yesvara/svara] Telegram voice failed:', (err as Error).message);
+      return { kind: 'reply', text: "Sorry, I couldn't download that voice message. Please send it again." };
+    }
+  }
+
+  private async download(fileId: string): Promise<Buffer> {
+    const info = await this.api<{ file_path?: string }>('getFile', { file_id: fileId });
+    if (!info.file_path) throw new Error('Telegram returned no file path');
+    const res = await fetch(`${this.baseUrl.replace('/bot', '/file/bot')}/${info.file_path}`);
+    if (!res.ok) throw new Error(`download failed (${res.status})`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length > MAX_ATTACHMENT_BYTES) throw new Error('file larger than 20 MB');
+    return buffer;
+  }
+
+  private async sendVoice(chatId: number, audio: Buffer): Promise<void> {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('voice', new Blob([audio], { type: 'audio/ogg' }), 'reply.ogg');
+    const res = await fetch(`${this.baseUrl}/sendVoice`, { method: 'POST', body: form });
+    const data = await res.json() as { ok: boolean; description?: string };
+    if (!data.ok) throw new Error(data.description ?? 'sendVoice failed');
   }
 
   /** Downloads a photo/document the user sent, saves it, and builds the text (and inline images) the agent receives. */
@@ -299,6 +355,10 @@ export class TelegramChannel implements SvaraChannel {
     for (const chunk of restChunks) await this.sendMessage(chatId, chunk);
 
     for (const attachment of attachments ?? []) {
+      if (attachment.mimeType === 'audio/ogg') {
+        const file = getRegisteredFile(attachment.token);
+        if (file) { await this.sendVoice(chatId, await fs.readFile(file.absolutePath)).catch(() => this.sendDocument(chatId, attachment)).catch(() => {}); continue; }
+      }
       await this.sendDocument(chatId, attachment).catch((err: Error) =>
         console.error('[@yesvara/svara] Telegram sendDocument failed:', err.message)
       );

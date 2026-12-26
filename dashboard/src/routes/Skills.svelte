@@ -45,7 +45,35 @@
     return str.split(',').map((s) => s.trim()).filter(Boolean);
   }
 
+  let catalog = [];
+  let catalogQuery = '';
+  let catalogBusy = '';
+  let catalogError = '';
+  $: catalogShown = catalog.filter((c) => !catalogQuery.trim() || `${c.name} ${c.description} ${c.category} ${(c.tags || []).join(' ')}`.toLowerCase().includes(catalogQuery.trim().toLowerCase()));
+
+  async function loadCatalog() {
+    try {
+      catalog = (await api.get('/api/skills/catalog')).skills || [];
+    } catch {
+      catalog = [];
+    }
+  }
+
+  async function installCatalog(item, update = false) {
+    catalogBusy = item.id;
+    catalogError = '';
+    try {
+      await api.post(`/api/skills/catalog/${item.id}/install`, update ? { update: true } : {});
+      await Promise.all([loadList(), loadCatalog()]);
+    } catch (e) {
+      catalogError = e instanceof ApiError ? e.message : 'Install failed.';
+    } finally {
+      catalogBusy = '';
+    }
+  }
+
   async function loadList() {
+    loadCatalog();
     listLoading = true;
     try {
       const res = await api.get('/api/skills');
@@ -242,6 +270,7 @@
               {skill.name} <span class="muted">({skill.id})</span>
               {#if skill.version}<span class="badge">v{skill.version}</span>{/if}
               {#if skill.metadata?.trust === 'agent-created'}<span class="badge accent">agent-created</span>{/if}
+              {#if skill.metadata?.trust === 'official'}<span class="badge">from catalog</span>{/if}
             </div>
             <div class="list-item-desc">{skill.description}</div>
             {#if (skill.metadata?.tags || []).length}
@@ -253,6 +282,36 @@
         </li>
       {/each}
     </ul>
+  {/if}
+
+  {#if !listLoading && enabled && catalog.length}
+    <h2 class="section-heading">Catalog</h2>
+    <p class="note">Ready-made skills that ship with SvaraJS. Installing copies one into this agent, where you can edit it. The agent can also install them itself with <code>skill_catalog</code>.</p>
+    <input class="catalog-search" placeholder="Search the catalog..." bind:value={catalogQuery} />
+    {#if catalogError}<p class="error-text">{catalogError}</p>{/if}
+    <div class="catalog-grid">
+      {#each catalogShown as item (item.id)}
+        <div class="catalog-card">
+          <div class="catalog-top">
+            <span class="badge">{item.category}</span>
+            {#if item.installed}<span class="badge accent">installed</span>{/if}
+          </div>
+          <div class="list-item-title">{item.name}</div>
+          <div class="list-item-desc">{item.description}</div>
+          {#if item.needs?.length}<div class="muted small">Uses: {item.needs.join(', ')}</div>{/if}
+          <div class="catalog-actions">
+            {#if !item.installed}
+              <button type="button" class="btn primary small" disabled={catalogBusy === item.id} on:click={() => installCatalog(item)}>{catalogBusy === item.id ? 'Installing...' : 'Install'}</button>
+            {:else}
+              <a class="btn secondary small" href="#/skills/{item.id}">Open</a>
+              {#if item.version && item.installedVersion !== item.version}
+                <button type="button" class="btn secondary small" disabled={catalogBusy === item.id} on:click={() => installCatalog(item, true)}>Update to v{item.version}</button>
+              {/if}
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
   {/if}
 {:else}
   <div class="toolbar" style="justify-content: flex-start;">
@@ -362,6 +421,12 @@
 {/if}
 
 <style>
+  .catalog-search { width: 100%; margin: 4px 0 12px; }
+  .catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+  .catalog-card { border: 1px solid var(--border, #e2e8f0); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; background: var(--surface, #fff); }
+  .catalog-top { display: flex; gap: 6px; }
+  .catalog-actions { display: flex; gap: 6px; margin-top: auto; padding-top: 6px; }
+  .small { font-size: 12px; }
   .form-row {
     display: grid;
     grid-template-columns: 1fr 1fr;

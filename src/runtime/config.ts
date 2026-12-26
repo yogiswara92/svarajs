@@ -103,8 +103,35 @@ const RuntimeConfigSchema = z.object({
     baseURL: z.string().optional(),
   }).optional(),
 
+  /** Speech-to-text, text-to-speech and video endpoints (OpenAI-shaped). Unset = the chat model's own connection. See media/client.ts. */
+  media: z.object({
+    baseURL: z.string().optional(),
+    apiKey: z.string().optional(),
+    apiKeyEnv: z.string().optional(),
+    transcription: z.object({ model: z.string().optional(), language: z.string().optional() }).optional(),
+    speech: z.object({ model: z.string().optional(), voice: z.string().optional() }).optional(),
+    video: z.object({ enabled: z.boolean().optional(), model: z.string().optional(), maxSeconds: z.number().optional() }).optional(),
+  }).optional(),
+
+  /** Voice notes in channels: transcribe them, and when to answer with one too ('auto' = when the user spoke). */
+  voice: z.object({
+    transcribe: z.boolean().optional(),
+    reply: z.enum(['auto', 'always', 'never']).optional(),
+    voice: z.string().optional(),
+    language: z.string().optional(),
+  }).optional(),
+
+  /** Plugins to load on start (see plugins/index.ts). `module` is a path relative to this file, or a package name. */
+  plugins: z.array(z.object({
+    module: z.string(),
+    enabled: z.boolean().optional(),
+    options: z.record(z.unknown()).optional(),
+  })).default([]),
+
   tools: z.object({
     terminal: ToolConfigSchema.optional(),
+    /** Computer use: a desktop the agent sees and drives (see tools/builtin/computer.ts). */
+    computer: ToolConfigSchema.optional(),
     filesystem: ToolConfigSchema.optional(),
     web: ToolConfigSchema.optional(),
     browser: ToolConfigSchema.optional(),

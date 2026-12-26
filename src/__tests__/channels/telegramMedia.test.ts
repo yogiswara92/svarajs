@@ -20,7 +20,7 @@ function telegramMock(update: unknown, opts: { fileBytes?: Buffer; getFileFails?
       return { ok: (opts.downloadStatus ?? 200) < 400, status: opts.downloadStatus ?? 200, arrayBuffer: async () => (opts.fileBytes ?? JPEG).buffer.slice((opts.fileBytes ?? JPEG).byteOffset, (opts.fileBytes ?? JPEG).byteOffset + (opts.fileBytes ?? JPEG).byteLength) };
     }
     const method = url.split('/').pop()!;
-    if (method !== 'getUpdates') calls.push({ method, body: init?.body ? JSON.parse(init.body) : undefined });
+    if (method !== 'getUpdates') calls.push({ method, body: typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body });
     const ok = (result: unknown) => ({ json: async () => ({ ok: true, result }) });
     if (method === 'getMe') return ok({ username: 'testbot' });
     if (method === 'getUpdates') { const r = served ? [] : [update]; served = true; return ok(r); }
@@ -31,8 +31,10 @@ function telegramMock(update: unknown, opts: { fileBytes?: Buffer; getFileFails?
   return { fn, calls, downloads };
 }
 
-function agentWith(receive: ReturnType<typeof vi.fn>): SvaraAgent {
-  return { receive, on: vi.fn(), off: vi.fn(), name: 'T', model: 'gpt-4o', clearHistory: vi.fn(), listSessions: vi.fn().mockReturnValue([]) } as unknown as SvaraAgent;
+const speech = { transcribe: vi.fn(), speak: vi.fn(), configured: true };
+
+function agentWith(receive: ReturnType<typeof vi.fn>, voice: Record<string, unknown> = { transcribe: true, reply: 'auto' }): SvaraAgent {
+  return { receive, on: vi.fn(), off: vi.fn(), name: 'T', model: 'gpt-4o', clearHistory: vi.fn(), listSessions: vi.fn().mockReturnValue([]), media: speech, voice } as unknown as SvaraAgent;
 }
 
 const update = (message: Record<string, unknown>) => ({ update_id: 1, message: { message_id: 9, from: { id: 111 }, chat: { id: 555 }, date: Math.floor(Date.now() / 1000), ...message } });
@@ -43,12 +45,12 @@ describe('TelegramChannel attachments', () => {
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svara-tg-')); });
   afterEach(async () => { await channel?.stop(); channel = null; vi.unstubAllGlobals(); fs.rmSync(dir, { recursive: true, force: true }); });
 
-  async function run(updateObj: unknown, opts: Parameters<typeof telegramMock>[1] = {}, cfg: Record<string, unknown> = {}) {
+  async function run(updateObj: unknown, opts: Parameters<typeof telegramMock>[1] = {}, cfg: Record<string, unknown> = {}, voice?: Record<string, unknown>) {
     const mock = telegramMock(updateObj, opts);
     vi.stubGlobal('fetch', mock.fn);
     const receive = vi.fn().mockResolvedValue({ response: 'ok' });
     channel = new TelegramChannel({ token: 'tok', pollingInterval: 5, downloadDir: dir, ...cfg });
-    await channel.mount(agentWith(receive));
+    await channel.mount(agentWith(receive, voice));
     await vi.waitFor(() => expect(mock.calls.some((c) => c.method === 'sendMessage') || receive.mock.calls.length > 0).toBe(true), { timeout: 2000 });
     return { ...mock, receive };
   }
@@ -91,9 +93,34 @@ describe('TelegramChannel attachments', () => {
   });
 
   it('replies (instead of staying silent) to media it cannot read, and does not call the agent', async () => {
-    const { calls, receive } = await run(update({ voice: { file_id: 'v', duration: 3 } }));
+    const { calls, receive } = await run(update({ video: { file_id: 'v', duration: 3 } }));
     expect(receive).not.toHaveBeenCalled();
-    expect(calls.find((c) => c.method === 'sendMessage')!.body.text).toMatch(/can't read voice messages yet/);
+    expect(calls.find((c) => c.method === 'sendMessage')!.body.text).toMatch(/can't read videos yet/);
+  });
+
+  it('transcribes a voice note, marks it as spoken, and answers with a voice note too', async () => {
+    speech.transcribe.mockReset().mockResolvedValue('besok jam sembilan ya');
+    speech.speak.mockReset().mockResolvedValue({ audio: Buffer.from('OggS-fake'), mimeType: 'audio/ogg', extension: '.ogg' });
+    const { receive, calls } = await run(update({ voice: { file_id: 'v', duration: 3, mime_type: 'audio/ogg', file_size: 900 } }), { fileBytes: Buffer.from('OggS') });
+    expect(receive.mock.calls[0][0].text).toBe('[Voice message from the user, transcribed]\nbesok jam sembilan ya');
+    expect(speech.transcribe.mock.calls[0][1]).toMatchObject({ mimeType: 'audio/ogg', filename: 'voice.ogg' });
+    await vi.waitFor(() => expect(calls.some((c) => c.method === 'sendVoice')).toBe(true), { timeout: 2000 });
+    expect(speech.speak.mock.calls[0][1]).toMatchObject({ format: 'opus' });
+  });
+
+  it('does not answer by voice when voice replies are off', async () => {
+    speech.transcribe.mockReset().mockResolvedValue('halo');
+    speech.speak.mockReset();
+    const { calls } = await run(update({ voice: { file_id: 'v', mime_type: 'audio/ogg' } }), { fileBytes: Buffer.from('OggS') }, {}, { transcribe: true, reply: 'never' });
+    await vi.waitFor(() => expect(calls.some((c) => c.method === 'sendMessage' && c.body?.text === 'ok')).toBe(true), { timeout: 2000 });
+    expect(speech.speak).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.method === 'sendVoice')).toBe(false);
+  });
+
+  it('hands the recording to the agent as a file when there is no speech service', async () => {
+    const { receive } = await run(update({ voice: { file_id: 'v', mime_type: 'audio/ogg' } }), { fileBytes: Buffer.from('OggS') }, {}, { transcribe: false, reply: 'auto' });
+    expect(receive.mock.calls[0][0].text).toMatch(/voice message/);
+    expect(receive.mock.calls[0][0].text).toMatch(/voice\.ogg \(audio\/ogg/);
   });
 
   it('refuses files over Telegram\'s 20 MB bot limit without downloading', async () => {

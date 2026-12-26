@@ -37,6 +37,11 @@ export class SkillRegistry {
     this.skillsDir = opts.skillsDir;
   }
 
+  /** The folder skills are kept in. */
+  get dir(): string {
+    return this.skillsDir;
+  }
+
   /** Re-scan skillsDir from disk, rebuilding the in-memory cache. */
   async scan(): Promise<SkillMeta[]> {
     this.cache.clear();

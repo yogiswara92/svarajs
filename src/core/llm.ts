@@ -344,7 +344,7 @@ function toOpenAITool(tool: InternalTool): Record<string, unknown> {
         properties: Object.fromEntries(
           Object.entries(tool.parameters).map(([k, p]) => [
             k,
-            { type: p.type, description: p.description, enum: p.enum },
+            { type: p.type, description: p.description, enum: p.enum, ...(p.type === 'array' ? { items: { type: 'string' } } : {}) },
           ])
         ),
         required: Object.entries(tool.parameters)
@@ -394,7 +394,7 @@ function toAnthropicTool(tool: InternalTool): Record<string, unknown> {
       properties: Object.fromEntries(
         Object.entries(tool.parameters).map(([k, p]) => [
           k,
-          { type: p.type, description: p.description, enum: p.enum },
+          { type: p.type, description: p.description, enum: p.enum, ...(p.type === 'array' ? { items: { type: 'string' } } : {}) },
         ])
       ),
       required: Object.entries(tool.parameters)

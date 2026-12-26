@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.4.0 (unreleased)
+
+### Added
+- **Skill catalog.** 16 ready-made business skills ship with the package (`catalog/skills`): daily briefing, lead
+  follow-up, customer replies, invoices (PDF, Rupiah, PPN), sales report, expense tracker, meeting minutes, weekly report,
+  content calendar, marketplace listings, competitor research, presentations, promo videos, voice-note replies, desktop
+  tasks, email triage. Install from the Skills page, `POST /api/skills/catalog/:id/install`, or let the agent do it with the
+  `skill_catalog` tool. Installed copies are marked trust `official`. `svara skills:catalog` lists them.
+- **Computer use.** `tools.computer` adds a `computer` tool (screenshot, click, double/right click, move, drag, type, key,
+  scroll, wait, open). Every action returns a screenshot the model sees. Backends: a virtual desktop in the agent's
+  sandbox container (Xvfb, xdotool, ImageMagick, Chromium), the local X display on Linux, or the real screen on macOS
+  (screencapture + cliclick).
+- **Tools can show the model pictures** (`withImages()`): the agent passes them to vision models after the tool results and
+  keeps only the newest screenshot when it trims old results. `browser_screenshot` now uses this.
+- **Voice.** Voice notes in Telegram, WhatsApp and the dashboard chat (microphone button) are transcribed; answers can also
+  go out as voice notes (`voice.reply`: auto / always / never). New tools `transcribe_audio` and `text_to_speech`, a
+  "Listen" button on answers, and Settings > Voice & video. Uses OpenAI-shaped `/audio/transcriptions` and `/audio/speech`
+  on the chat connection unless `media.baseURL` is set.
+- **Video.** `video_generate` / `video_check` make clips from a prompt and optional start/end pictures through a
+  `/videos` endpoint (OpenRouter shape), off unless `media.video.enabled`. `video_edit` (ffmpeg) trims, joins, adds music or
+  a voice-over, burns subtitles, adds captions, reframes to 16:9 / 9:16 / 1:1 / 4:5, changes speed, extracts audio, makes
+  slideshows and thumbnails.
+- **Plugin SDK.** `definePlugin({ name, setup(api) })` with `addTool`, `addContextProvider`, hooks (`message`, `reply`,
+  `toolCall` with block/rewrite, `toolResult`), public routes at `/plugins/<name>/...`, `options` and a `dataDir`.
+  `agent.use(plugin)` in code, `plugins` in svara.config.json, `svara plugin new <name>`, and a Plugins page.
+
+### Changed
+- Array tool parameters now send `items: { type: 'string' }` (some providers reject arrays without it).
+- The ESM build gets `__dirname` shims (`--shims`), so bundled files (the catalog) are found from `import` too.
+
 ## 1.3.0
 
 ### Added

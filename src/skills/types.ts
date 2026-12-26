@@ -11,7 +11,8 @@
 export type SkillPlatform = 'macos' | 'linux' | 'windows';
 
 /** How this skill came to exist - drives the guard policy in skills/guard.ts. */
-export type SkillTrust = 'human' | 'agent-created' | 'hub';
+/** 'official' = installed from the catalog that ships with SvaraJS (reviewed, treated like a human-written skill). */
+export type SkillTrust = 'human' | 'official' | 'agent-created' | 'hub';
 
 export interface SkillPrerequisites {
   /** Env vars this skill expects to be set (informational - not enforced). */

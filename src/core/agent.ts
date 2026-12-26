@@ -56,6 +56,8 @@ import type {
   RetrievedDocument,
   ContextProvider,
   LLMResponse,
+  LLMImage,
+  ToolExecution,
 } from './types.js';
 import { ConversationMemory } from '../memory/conversation.js';
 import { ContextBuilder } from '../memory/context.js';
@@ -72,6 +74,10 @@ import { SvaraDB } from '../database/sqlite.js';
 import { ToolExecutor } from '../tools/executor.js';
 import { drainPendingTokens, getRegisteredFile } from '../tools/builtin/sendFile.js';
 import { TraceRecorder, clip } from './trace.js';
+import { extractToolImages } from './toolImages.js';
+import { MediaClient, type MediaSettings } from '../media/client.js';
+import type { VoiceSettings } from '../media/voice.js';
+import { PluginManager, type SvaraPlugin, type PluginRoute } from '../plugins/index.js';
 import { pruneToolResults, RepeatGuard, wrapUpPrompt, fallbackStop, type StopReason } from './loopGuard.js';
 import type { Tool } from '../types.js';
 
@@ -261,6 +267,15 @@ export interface AgentConfig {
   timezone?: string;
 
   /**
+   * Speech-to-text, text-to-speech and video endpoints (OpenAI-shaped). Defaults to the chat model's own connection
+   * when that is OpenAI-compatible. See media/client.ts.
+   */
+  media?: MediaSettings;
+
+  /** Voice messages in channels: transcribe incoming voice notes, and when to answer with a voice note too. */
+  voice?: VoiceSettings;
+
+  /**
    * Print detailed logs of every LLM call, tool execution, and memory operation.
    * Useful during development. Default: false
    */
@@ -289,6 +304,9 @@ export class SvaraAgent extends EventEmitter {
   private readonly verbose: boolean;
   private readonly persistMemory: boolean;
 
+  private mediaSettings: MediaSettings;
+  private readonly plugins: PluginManager;
+  private voiceSettings: VoiceSettings;
   private readonly skillRegistry: SkillRegistry | null = null;
   private readonly learningMemory: LearningMemory | null = null;
   private readonly backgroundReview: BackgroundReview | null = null;
@@ -403,6 +421,44 @@ export class SvaraAgent extends EventEmitter {
     }
 
     this.embeddingsConfig = config.embeddings ?? { provider: 'openai' };
+    this.mediaSettings = config.media ?? {};
+    this.voiceSettings = config.voice ?? {};
+    this.plugins = new PluginManager(this);
+  }
+
+  /**
+   * Adds a plugin (see plugins/index.ts): its tools, hooks and routes. A plugin whose setup throws is recorded with
+   * its error (listPlugins) and does not stop the agent.
+   */
+  async use<O>(plugin: SvaraPlugin<O>, options?: O, source?: string): Promise<this> {
+    await this.plugins.use(plugin, options, source);
+    return this;
+  }
+
+  /** Loaded plugins with what each added (and an error if its setup failed). */
+  listPlugins(): ReturnType<PluginManager['list']> {
+    return this.plugins.list();
+  }
+
+  /** HTTP routes plugins asked for, to be mounted at /plugins/<name>/... by the host server. */
+  getPluginRoutes(): PluginRoute[] {
+    return this.plugins.routes;
+  }
+
+  /** Audio/video client on the current connection (follows useModel when no own media endpoint is set). */
+  get media(): MediaClient {
+    return new MediaClient(this.mediaSettings, { provider: this.llmConfig.provider, baseURL: this.llmConfig.baseURL, apiKey: this.llmConfig.apiKey });
+  }
+
+  /** How this agent handles voice messages. */
+  get voice(): Required<Pick<VoiceSettings, 'transcribe' | 'reply'>> & VoiceSettings {
+    return { ...this.voiceSettings, transcribe: this.voiceSettings.transcribe !== false, reply: this.voiceSettings.reply ?? 'auto' };
+  }
+
+  /** Replaces the media/voice settings while running (dashboard save, no restart). */
+  setMediaSettings(media?: MediaSettings, voice?: VoiceSettings): void {
+    if (media) this.mediaSettings = media;
+    if (voice) this.voiceSettings = voice;
   }
 
   // ─── Public API ────────────────────────────────────────────────────────────
@@ -675,6 +731,7 @@ export class SvaraAgent extends EventEmitter {
     for (const [, channel] of this.channels) {
       await channel.stop();
     }
+    await this.plugins.teardownAll();
     this.isStarted = false;
     this.emit('stopped');
   }
@@ -820,12 +877,34 @@ export class SvaraAgent extends EventEmitter {
     if (this.persistMemory) this.db.saveMessage({ id: crypto.randomUUID(), sessionId, role: 'assistant', content, metadata });
   }
 
+  /** Runs the model's tool calls, through the plugins' toolCall/toolResult hooks when there are any. */
+  private async runTools(calls: LLMResponse['toolCalls'] & object, ctx: InternalAgentContext): Promise<ToolExecution[]> {
+    if (!this.plugins.has('toolCall') && !this.plugins.has('toolResult')) return this.executor.executeAll(calls, ctx);
+    return Promise.all(calls.map(async (call) => {
+      const gate = this.plugins.has('toolCall')
+        ? await this.plugins.onToolCall({ name: call.name, args: call.arguments, sessionId: ctx.sessionId })
+        : { args: call.arguments };
+      if (gate.blocked) return { toolCallId: call.id, name: call.name, result: null, error: gate.blocked, duration: 0 };
+      const done = await this.executor.execute({ ...call, arguments: gate.args }, ctx);
+      if (this.plugins.has('toolResult')) {
+        done.result = await this.plugins.onToolResult({ name: call.name, args: gate.args, sessionId: ctx.sessionId, result: done.result, error: done.error });
+      }
+      return done;
+    }));
+  }
+
   private async run(message: string, options: AgentRunOptions): Promise<AgentRunResult> {
     const startTime = Date.now();
     const sessionId = options.sessionId ?? crypto.randomUUID();
     const userId = options.userId ?? 'unknown';
     // Caller-owned history: the turn is stateless - no session tracking, hydration or persistence here.
     const externalHistory = options.history;
+
+    // Plugins may rewrite the message before anything else sees it
+    const originalMessage = message;
+    if (this.plugins.has('message')) {
+      message = await this.plugins.onMessage({ text: message, sessionId, userId, channel: options.metadata?.channel ? String(options.metadata.channel) : undefined });
+    }
 
     // Track user and session
     if (!externalHistory) await this.trackUserAndSession(userId, sessionId);
@@ -1007,10 +1086,17 @@ export class SvaraAgent extends EventEmitter {
 
       // Execute all tool calls concurrently
       const toolSteps = new Map(llmResponse.toolCalls.map((tc) => [tc.id, trace.start('tool', tc.name, { iteration: iterations, args: clip(tc.arguments, 500) })]));
-      const results = await this.executor.executeAll(llmResponse.toolCalls, internalCtx);
+      const results = await this.runTools(llmResponse.toolCalls, internalCtx);
       for (const r of results) {
         const st = toolSteps.get(r.toolCallId);
         if (st) trace.end(st, r.error ? { status: 'error', error: clip(r.error, 400) } : { result: clip(r.result, 700) });
+      }
+
+      // Pictures a tool returned (a screenshot) are shown to the model after the tool results, not as JSON text
+      const shown: Array<{ name: string; images: LLMImage[] }> = [];
+      for (const r of results) {
+        const { result: rest, images } = extractToolImages(r.result);
+        if (images.length) { r.result = rest; shown.push({ name: r.name, images }); }
       }
 
       for (const result of results) {
@@ -1037,6 +1123,14 @@ export class SvaraAgent extends EventEmitter {
           sessionId, toolCallId: result.toolCallId, name: result.name, result: result.result, error: result.error,
         });
       }
+
+      if (shown.length) {
+        const vision = modelSupportsVision(this.llmConfig.model, this.llmConfig.vision);
+        const names = [...new Set(shown.map((s) => s.name))].join(', ');
+        messages.push(vision
+          ? { role: 'user', content: `[The picture(s) returned by ${names} above. This is what the screen looks like now.]`, images: shown.flatMap((s) => s.images).slice(-3), toolImages: true }
+          : { role: 'user', content: `[${names} returned a picture, but the current model cannot see images. Switch to a model with vision to work from screenshots.]`, toolImages: true });
+      }
     }
 
     if (!finalResponse) {
@@ -1055,6 +1149,10 @@ export class SvaraAgent extends EventEmitter {
         finalResponse = fallbackStop(stopReason, iterations, toolsUsed);
         trace.end(wrapStep, { status: 'error', error: clip((err as Error).message, 300) });
       }
+    }
+
+    if (this.plugins.has('reply')) {
+      finalResponse = await this.plugins.onReply({ text: finalResponse, sessionId, userId, channel: options.metadata?.channel ? String(options.metadata.channel) : undefined, message: originalMessage, toolsUsed: [...new Set(toolsUsed)] });
     }
 
     // Any files the send_file tool queued this turn - resolved to their
